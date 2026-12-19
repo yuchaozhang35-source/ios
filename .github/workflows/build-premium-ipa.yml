@@ -1,0 +1,125 @@
+name: Build Unsigned Cryptomator IPA (Premium)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "cryptomator/ios 的分支或标签"
+        required: true
+        default: "develop"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    name: Build full-feature unsigned IPA on GitHub's macOS runner
+    runs-on: xcode-27
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Cryptomator iOS source
+        uses: actions/checkout@v4
+        with:
+          repository: cryptomator/ios
+          ref: ${{ inputs.ref }}
+
+      - name: Select Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Project requests Xcode $(cat .xcode-version)"
+          ls -d /Applications/Xcode*.app || true
+          WANTED="/Applications/Xcode_$(cat .xcode-version).app"
+          if [ -d "$WANTED" ]; then
+            sudo xcode-select -s "$WANTED"
+          else
+            echo "::warning::$WANTED was not found; falling back to the runner's default Xcode"
+          fi
+          xcode-select -p
+          xcodebuild -version
+
+      - name: Generate placeholder cloud-access configuration
+        shell: bash
+        run: |
+          set -e
+          cd fastlane
+          sh ./scripts/create-cloud-access-secrets.sh
+
+      - name: Build Release app with ALWAYS_PREMIUM
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project Cryptomator.xcodeproj \
+            -scheme Cryptomator \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$GITHUB_WORKSPACE/DerivedData" \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) ALWAYS_PREMIUM' \
+            build > "$GITHUB_WORKSPACE/xcodebuild.log" 2>&1 || {
+              echo "::group::xcodebuild failure log (tail)"
+              tail -n 250 "$GITHUB_WORKSPACE/xcodebuild.log"
+              echo "::endgroup::"
+              exit 1
+            }
+          tail -n 40 "$GITHUB_WORKSPACE/xcodebuild.log"
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="$GITHUB_WORKSPACE/DerivedData/Build/Products/Release-iphoneos/Cryptomator.app"
+
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Expected app was not produced. Candidate .app bundles:"
+            find "$GITHUB_WORKSPACE/DerivedData/Build/Products" -maxdepth 5 -type d -name '*.app' -print || true
+            exit 1
+          fi
+
+          echo "App bundle: $APP_PATH"
+          echo "Embedded extensions:"
+          find "$APP_PATH/PlugIns" -maxdepth 1 -type d -name '*.appex' -print || true
+
+          if [ ! -d "$APP_PATH/PlugIns" ]; then
+            echo "Missing embedded extensions in PlugIns"
+            exit 1
+          fi
+
+          STAGE="$RUNNER_TEMP/ipa-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Payload"
+          cp -R "$APP_PATH" "$STAGE/Payload/Cryptomator.app"
+
+          IPA="$GITHUB_WORKSPACE/Cryptomator-Premium-unsigned.ipa"
+          rm -f "$IPA"
+          (cd "$STAGE" && zip -qry "$IPA" Payload)
+          shasum -a 256 "$IPA" | tee "$GITHUB_WORKSPACE/SHA256SUMS.txt"
+          ls -lh "$IPA"
+          unzip -l "$IPA" | head -n 30
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cryptomator-Premium-unsigned-ipa
+          path: |
+            Cryptomator-Premium-unsigned.ipa
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 3
